@@ -9,13 +9,13 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 public final class SchedulerUtil {
 
     private static final boolean FOLIA;
-    private static final MethodHandle GET_ASYNC_SCHEDULER;
-    private static final MethodHandle ASYNC_RUN_NOW;
     private static final MethodHandle GET_GLOBAL_SCHEDULER;
     private static final MethodHandle GLOBAL_RUN;
     private static final MethodHandle GLOBAL_RUN_AT_FIXED_RATE;
@@ -33,8 +33,6 @@ public final class SchedulerUtil {
             folia = false;
         }
 
-        MethodHandle getAsyncScheduler = null;
-        MethodHandle asyncRunNow = null;
         MethodHandle getGlobalScheduler = null;
         MethodHandle globalRun = null;
         MethodHandle globalRunAtFixedRate = null;
@@ -46,14 +44,11 @@ public final class SchedulerUtil {
         if (folia) {
             try {
                 MethodHandles.Lookup lookup = MethodHandles.lookup();
-                Class<?> asyncScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.AsyncScheduler");
                 Class<?> globalScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler");
                 Class<?> entityScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.EntityScheduler");
                 Class<?> scheduledTask = Class.forName("io.papermc.paper.threadedregions.scheduler.ScheduledTask");
                 Class<?> serverClass = Bukkit.getServer().getClass();
 
-                getAsyncScheduler = lookup.findVirtual(serverClass, "getAsyncScheduler", MethodType.methodType(asyncScheduler));
-                asyncRunNow = lookup.findVirtual(asyncScheduler, "runNow", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
                 getGlobalScheduler = lookup.findVirtual(serverClass, "getGlobalRegionScheduler", MethodType.methodType(globalScheduler));
                 globalRun = lookup.findVirtual(globalScheduler, "run", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
                 globalRunAtFixedRate = lookup.findVirtual(globalScheduler, "runAtFixedRate", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, long.class, long.class));
@@ -68,8 +63,6 @@ public final class SchedulerUtil {
         }
 
         FOLIA = folia;
-        GET_ASYNC_SCHEDULER = getAsyncScheduler;
-        ASYNC_RUN_NOW = asyncRunNow;
         GET_GLOBAL_SCHEDULER = getGlobalScheduler;
         GLOBAL_RUN = globalRun;
         GLOBAL_RUN_AT_FIXED_RATE = globalRunAtFixedRate;
@@ -86,16 +79,9 @@ public final class SchedulerUtil {
     }
 
     public static void runAsync(Plugin plugin, Runnable task) {
-        if (FOLIA) {
-            try {
-                Object scheduler = GET_ASYNC_SCHEDULER.invoke(Bukkit.getServer());
-                ASYNC_RUN_NOW.invoke(scheduler, plugin, (Consumer<?>) t -> task.run());
-            } catch (Throwable e) {
-                throw new RuntimeException(e);
-            }
-        } else {
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
-        }
+        CompletableFuture.runAsync(task).whenComplete((ignored, error) -> {
+            if (error != null) plugin.getLogger().log(Level.SEVERE, "Async task failed", error);
+        });
     }
 
     public static void runSync(Plugin plugin, Runnable task) {
