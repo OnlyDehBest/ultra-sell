@@ -1122,7 +1122,7 @@ MUSHROOM_STEM:
   price-per-unit: 1
 IRON_BARS:
   price-per-unit: 0.2
-CHAIN:
+IRON_CHAIN:
   price-per-unit: 0.2
 GLASS_PANE:
   price-per-unit: 0.2
