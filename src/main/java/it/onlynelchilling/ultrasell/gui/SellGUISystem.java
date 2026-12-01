@@ -6,27 +6,33 @@ import it.onlynelchilling.ultrasell.config.ConfigManager.DecorationItem;
 import it.onlynelchilling.ultrasell.config.ConfigManager.SoundEntry;
 import it.onlynelchilling.ultrasell.sell.SellService;
 import it.onlynelchilling.ultrasell.utils.MessageUtils;
-import it.onlynelchilling.ultrasell.utils.SchedulerUtil;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Tag;
 import org.bukkit.block.ShulkerBox;
+import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 public class SellGUISystem {
 
+    private record GuiLayout(String title, int size, ItemStack[] template, Set<Integer> decorationSlots) {}
+
     private final UltraSell plugin;
 
-    private String cachedTitle;
-    private int cachedSize;
-    private ItemStack[] cachedDecorationTemplate;
-    private Set<Integer> cachedDecorationSlots;
+    private volatile GuiLayout layout;
 
     public SellGUISystem(UltraSell plugin) {
         this.plugin = plugin;
@@ -35,10 +41,10 @@ public class SellGUISystem {
 
     public void rebuildGUICache() {
         ConfigManager cfg = plugin.getConfigManager();
-        cachedTitle = plugin.getMessageUtils().toLegacy(cfg.getGuiTitle());
-        cachedSize = cfg.getGuiSize();
+        String title = plugin.getMessageUtils().toLegacy(cfg.getGuiTitle());
+        int size = cfg.getGuiSize();
 
-        ItemStack[] template = new ItemStack[cachedSize];
+        ItemStack[] template = new ItemStack[size];
         HashSet<Integer> decoSlots = new HashSet<>();
         MessageUtils msgUtils = plugin.getMessageUtils();
 
@@ -50,24 +56,23 @@ public class SellGUISystem {
                 meta.setDisplayName(msgUtils.toLegacy(decoration.name()));
 
                 if (!decoration.lore().isEmpty()) {
-                    meta.setLore(decoration.lore().stream()
-                            .map(msgUtils::toLegacy)
-                            .toList());
+                    List<String> lore = new ArrayList<>(decoration.lore().size());
+                    for (String line : decoration.lore()) lore.add(msgUtils.toLegacy(line));
+                    meta.setLore(lore);
                 }
 
                 item.setItemMeta(meta);
             }
 
             for (int slot : decoration.slots()) {
-                if (slot >= 0 && slot < cachedSize) {
+                if (slot >= 0 && slot < size) {
                     template[slot] = item;
                     decoSlots.add(slot);
                 }
             }
         }
 
-        cachedDecorationTemplate = template;
-        cachedDecorationSlots = Set.copyOf(decoSlots);
+        layout = new GuiLayout(title, size, template, Set.copyOf(decoSlots));
     }
 
     public void openSellGUI(Player player) {
@@ -96,16 +101,31 @@ public class SellGUISystem {
             return;
         }
 
-        SchedulerUtil.runAsync(plugin, () -> {
-            SellResult result = processSellItems(items);
+        SellResult result = processSellItems(items);
 
-            SchedulerUtil.runForEntity(plugin, player, () -> {
-                if (!player.isOnline()) return;
+        if (result.totalPrice() <= 0) {
+            returnItems(player, result.itemsReturned());
+            if (!result.itemsReturned().isEmpty()) {
+                notifyNoSellableItems(player, result.itemsReturned().size());
+            }
+            return;
+        }
 
-                returnUnsellableItems(player, result.itemsReturned());
-                handlePayment(player, result);
-            }, null);
-        });
+        SellService sell = plugin.getSellService();
+        Optional<SellService.Payment> payment = sell.tryDeposit(player, result.totalPrice(), result.totalItemsSold(), 1.0);
+        if (payment.isEmpty()) {
+            returnItems(player, items);
+            sell.notifyDepositFailed(player);
+            return;
+        }
+
+        returnItems(player, result.itemsReturned());
+        sell.notify(player, payment.get(), "sold-success", true);
+        playSound(player, plugin.getConfigManager().getSellSuccessSound());
+
+        if (!result.itemsReturned().isEmpty()) {
+            notifyUnsellableItems(player, result.itemsReturned().size());
+        }
     }
 
     public void sellHand(Player player) {
@@ -126,12 +146,16 @@ public class SellGUISystem {
 
         int amount = item.getAmount();
 
+        SellService sell = plugin.getSellService();
+        Optional<SellService.Payment> payment = sell.tryDeposit(player, price * amount, amount, 1.0);
+        if (payment.isEmpty()) {
+            sell.notifyDepositFailed(player);
+            return;
+        }
+
         player.getInventory().setItemInMainHand(null);
-
-        double totalPrice = price * amount;
-        SellResult result = new SellResult(totalPrice, amount, List.of());
-
-        handlePayment(player, result);
+        sell.notify(player, payment.get(), "sold-success", true);
+        playSound(player, plugin.getConfigManager().getSellSuccessSound());
     }
 
     private SellResult processSellItems(List<ItemStack> items) {
@@ -175,6 +199,7 @@ public class SellGUISystem {
 
         double price = 0.0;
         int itemCount = 0;
+        boolean soldContent = false;
         ArrayList<ItemStack> unsellable = new ArrayList<>();
 
         Double shulkerPrice = prices.get(shulkerItem.getType());
@@ -183,7 +208,9 @@ public class SellGUISystem {
             itemCount++;
         }
 
-        for (ItemStack content : shulkerBox.getInventory().getContents()) {
+        Inventory contents = shulkerBox.getInventory();
+        for (int slot = 0; slot < contents.getSize(); slot++) {
+            ItemStack content = contents.getItem(slot);
             if (content == null || content.getType().isAir()) continue;
 
             Double contentPrice = prices.get(content.getType());
@@ -191,43 +218,39 @@ public class SellGUISystem {
             if (contentPrice != null) {
                 price += contentPrice * content.getAmount();
                 itemCount += content.getAmount();
-            } else {
+                contents.setItem(slot, null);
+                soldContent = true;
+            } else if (shulkerPrice != null) {
                 unsellable.add(content.clone());
             }
+        }
+
+        if (shulkerPrice == null) {
+            unsellable.add(soldContent ? withContents(shulkerItem, meta, shulkerBox) : shulkerItem);
         }
 
         return new ShulkerResult(price, itemCount, unsellable);
     }
 
-    private void returnUnsellableItems(Player player, List<ItemStack> itemsReturned) {
-        if (itemsReturned.isEmpty()) return;
-
-        org.bukkit.inventory.PlayerInventory playerInv = player.getInventory();
-        org.bukkit.Location playerLoc = player.getLocation();
-        org.bukkit.World world = player.getWorld();
-
-        for (ItemStack item : itemsReturned) {
-            Map<Integer, ItemStack> leftovers = playerInv.addItem(item);
-            leftovers.values().forEach(leftover -> world.dropItem(playerLoc, leftover));
-        }
+    private ItemStack withContents(ItemStack shulkerItem, BlockStateMeta meta, ShulkerBox shulkerBox) {
+        meta.setBlockState(shulkerBox);
+        ItemStack updated = shulkerItem.clone();
+        updated.setItemMeta(meta);
+        return updated;
     }
 
-    private void handlePayment(Player player, SellResult result) {
-        if (result.totalPrice() <= 0) {
-            if (!result.itemsReturned().isEmpty()) {
-                notifyNoSellableItems(player, result.itemsReturned().size());
+    private void returnItems(Player player, List<ItemStack> items) {
+        if (items.isEmpty()) return;
+
+        PlayerInventory playerInv = player.getInventory();
+        Location playerLoc = player.getLocation();
+        World world = player.getWorld();
+
+        for (ItemStack item : items) {
+            Map<Integer, ItemStack> leftovers = playerInv.addItem(item);
+            for (ItemStack leftover : leftovers.values()) {
+                world.dropItem(playerLoc, leftover);
             }
-            return;
-        }
-
-        SellService sell = plugin.getSellService();
-        SellService.Payment payment = sell.deposit(player, result.totalPrice(), result.totalItemsSold());
-        sell.notify(player, payment, "sold-success", true);
-
-        playSound(player, plugin.getConfigManager().getSellSuccessSound());
-
-        if (!result.itemsReturned().isEmpty()) {
-            notifyUnsellableItems(player, result.itemsReturned().size());
         }
     }
 
@@ -257,10 +280,11 @@ public class SellGUISystem {
 
         SellInventory(SellGUISystem system) {
             this.system = system;
-            this.inventory = Bukkit.createInventory(this, system.cachedSize, system.cachedTitle);
-            this.decorationSlots = system.cachedDecorationSlots;
+            GuiLayout current = system.layout;
+            this.inventory = Bukkit.createInventory(this, current.size(), current.title());
+            this.decorationSlots = current.decorationSlots();
 
-            ItemStack[] template = system.cachedDecorationTemplate;
+            ItemStack[] template = current.template();
             for (int i = 0; i < template.length; i++) {
                 if (template[i] != null) {
                     inventory.setItem(i, template[i]);

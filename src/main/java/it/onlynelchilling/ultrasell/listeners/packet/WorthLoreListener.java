@@ -24,6 +24,7 @@ import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
@@ -46,10 +47,23 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
 
     private final UltraSell plugin;
 
-    private final Map<String, Double> stringPriceCache = new ConcurrentHashMap<>();
-    private final Cache<ItemType, Double> resolvedPriceCache = Caffeine.newBuilder().maximumSize(2048).build();
+    private record PriceSnapshot(Map<String, Double> pricesByName,
+                                 Cache<ItemType, Double> resolvedPrices,
+                                 Cache<Double, Component> worthLines) {
+
+        static PriceSnapshot of(Map<String, Double> pricesByName) {
+            return new PriceSnapshot(pricesByName,
+                    Caffeine.newBuilder().maximumSize(2048).build(),
+                    Caffeine.newBuilder().maximumSize(4096).build());
+        }
+
+        boolean isEmpty() {
+            return pricesByName.isEmpty();
+        }
+    }
+
     private final Cache<ItemType, Boolean> shulkerCheckCache = Caffeine.newBuilder().maximumSize(64).build();
-    private final Cache<Double, Component> worthLineCache = Caffeine.newBuilder().maximumSize(4096).build();
+    private volatile PriceSnapshot snapshot = PriceSnapshot.of(Map.of());
 
     private static final Set<String> SHULKER_NAMES = Set.of(
             "minecraft:shulker_box", "minecraft:white_shulker_box", "minecraft:orange_shulker_box",
@@ -68,20 +82,23 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
     }
 
     public void rebuildPriceCache() {
-        stringPriceCache.clear();
-        resolvedPriceCache.invalidateAll();
-        shulkerCheckCache.invalidateAll();
-        worthLineCache.invalidateAll();
+        Map<String, Double> pricesByName = new HashMap<>();
 
         if (plugin.getConfigManager().isWorthLoreEnabled()) {
             for (Map.Entry<Material, Double> entry : plugin.getConfigManager().getPrices().entrySet()) {
-                stringPriceCache.put("minecraft:" + entry.getKey().name().toLowerCase(Locale.ROOT), entry.getValue());
+                pricesByName.put("minecraft:" + entry.getKey().name().toLowerCase(Locale.ROOT), entry.getValue());
             }
         }
+
+        snapshot = PriceSnapshot.of(Map.copyOf(pricesByName));
 
         for (Player player : Bukkit.getOnlinePlayers()) {
             scheduleUpdate(player);
         }
+    }
+
+    public void unregisterBukkitListener() {
+        HandlerList.unregisterAll(this);
     }
 
     @EventHandler
@@ -140,17 +157,18 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
 
     @Override
     public void onPacketPlaySend(PacketPlaySendEvent event) {
-        if (stringPriceCache.isEmpty()) return;
+        PriceSnapshot prices = snapshot;
+        if (prices.isEmpty()) return;
 
         PacketTypeCommon type = event.getPacketType();
         if (type == PacketType.Play.Server.WINDOW_ITEMS) {
-            processWindowItems(event);
+            processWindowItems(event, prices);
         } else if (type == PacketType.Play.Server.SET_SLOT) {
-            processSetSlot(event);
+            processSetSlot(event, prices);
         }
     }
 
-    private void processWindowItems(PacketPlaySendEvent event) {
+    private void processWindowItems(PacketPlaySendEvent event, PriceSnapshot prices) {
         if (!(event.getPlayer() instanceof Player player)) return;
         if (isPluginGui(player)) return;
 
@@ -162,7 +180,7 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
 
         for (int i = 0, size = items.size(); i < size; i++) {
             ItemStack item = items.get(i);
-            ItemStack processed = creative ? strip(item) : inject(item);
+            ItemStack processed = creative ? strip(item) : inject(item, prices);
             if (processed != item) {
                 items.set(i, processed);
                 changed = true;
@@ -172,7 +190,7 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         if (changed) wrapper.setItems(items);
 
         wrapper.getCarriedItem().ifPresent(carried -> {
-            ItemStack processed = creative ? strip(carried) : inject(carried);
+            ItemStack processed = creative ? strip(carried) : inject(carried, prices);
             if (processed != carried) {
                 wrapper.setCarriedItem(processed);
                 event.markForReEncode(true);
@@ -182,7 +200,7 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         if (changed) event.markForReEncode(true);
     }
 
-    private void processSetSlot(PacketPlaySendEvent event) {
+    private void processSetSlot(PacketPlaySendEvent event, PriceSnapshot prices) {
         if (!(event.getPlayer() instanceof Player player)) return;
         if (isPluginGui(player)) return;
 
@@ -190,25 +208,25 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         WrapperPlayServerSetSlot wrapper = new WrapperPlayServerSetSlot(event);
         ItemStack current = wrapper.getItem();
 
-        ItemStack processed = creative ? strip(current) : inject(current);
+        ItemStack processed = creative ? strip(current) : inject(current, prices);
         if (processed != current) {
             wrapper.setItem(processed);
             event.markForReEncode(true);
         }
     }
 
-    private ItemStack inject(ItemStack peItem) {
+    private ItemStack inject(ItemStack peItem, PriceSnapshot prices) {
         if (peItem == null || peItem.isEmpty()) return peItem;
 
         ItemType itemType = peItem.getType();
-        double unitPrice = getPrice(itemType);
+        double unitPrice = getPrice(itemType, prices);
         boolean isShulker = isShulkerBox(itemType);
         if (unitPrice <= 0 && !isShulker) return peItem;
 
-        double total = calcTotal(peItem, unitPrice, isShulker);
+        double total = calcTotal(peItem, unitPrice, isShulker, prices);
         if (total <= 0) return peItem;
 
-        Component worthLine = buildWorthLine(total);
+        Component worthLine = buildWorthLine(total, prices);
         ItemLore loreComponent = peItem.getComponent(ComponentTypes.LORE).orElse(null);
 
         List<Component> lines;
@@ -240,7 +258,7 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         return WORTH_MARKER.equals(component.insertion());
     }
 
-    private double calcTotal(ItemStack peItem, double unitPrice, boolean isShulker) {
+    private double calcTotal(ItemStack peItem, double unitPrice, boolean isShulker, PriceSnapshot prices) {
         double selfPrice = unitPrice * peItem.getAmount();
 
         if (!isShulker) return selfPrice;
@@ -251,7 +269,7 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         double contentTotal = 0;
         for (ItemStack inner : contents.getItems()) {
             if (inner == null || inner.isEmpty()) continue;
-            double innerPrice = getPrice(inner.getType());
+            double innerPrice = getPrice(inner.getType(), prices);
             if (innerPrice > 0) {
                 contentTotal += innerPrice * inner.getAmount();
             }
@@ -286,14 +304,14 @@ public class WorthLoreListener extends SimplePacketListenerAbstract implements L
         return clone;
     }
 
-    private double getPrice(ItemType type) {
+    private double getPrice(ItemType type, PriceSnapshot prices) {
         if (type == null) return 0;
-        return resolvedPriceCache.get(type,
-                t -> stringPriceCache.getOrDefault(t.getName().toString(), 0.0));
+        return prices.resolvedPrices().get(type,
+                t -> prices.pricesByName().getOrDefault(t.getName().toString(), 0.0));
     }
 
-    private Component buildWorthLine(double total) {
-        return worthLineCache.get(total, t -> {
+    private Component buildWorthLine(double total, PriceSnapshot prices) {
+        return prices.worthLines().get(total, t -> {
             ConfigManager cfg = plugin.getConfigManager();
             String format = cfg.getWorthLoreFormat()
                     .replace("{price}", cfg.formatPriceSmart(t))

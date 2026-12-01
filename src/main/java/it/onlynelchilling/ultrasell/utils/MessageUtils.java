@@ -8,42 +8,28 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.entity.Player;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashSet;
-import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class MessageUtils {
 
-    private static final Pattern HEX_PATTERN = Pattern.compile("&#([A-Fa-f0-9]{6})");
+    private static final Pattern HEX_PATTERN = Pattern.compile("(?<!\\\\)&#([A-Fa-f0-9]{6})");
+    private static final Pattern BUNGEE_HEX_PATTERN = Pattern.compile("(?<!\\\\)&x((?:&[A-Fa-f0-9]){6})");
 
-    private static final Map<Character, String> COLOR_MAP = Map.ofEntries(
-            Map.entry('0', "<black>"), Map.entry('1', "<dark_blue>"),
-            Map.entry('2', "<dark_green>"), Map.entry('3', "<dark_aqua>"),
-            Map.entry('4', "<dark_red>"), Map.entry('5', "<dark_purple>"),
-            Map.entry('6', "<gold>"), Map.entry('7', "<gray>"),
-            Map.entry('8', "<dark_gray>"), Map.entry('9', "<blue>"),
-            Map.entry('a', "<green>"), Map.entry('b', "<aqua>"),
-            Map.entry('c', "<red>"), Map.entry('d', "<light_purple>"),
-            Map.entry('e', "<yellow>"), Map.entry('f', "<white>")
-    );
+    private static final String COLOR_CODES = "0123456789abcdef";
+    private static final String[] COLOR_TAGS = {
+            "<black>", "<dark_blue>", "<dark_green>", "<dark_aqua>",
+            "<dark_red>", "<dark_purple>", "<gold>", "<gray>",
+            "<dark_gray>", "<blue>", "<green>", "<aqua>",
+            "<red>", "<light_purple>", "<yellow>", "<white>"
+    };
 
-    private static final Map<Character, String> DECORATION_OPEN_MAP = Map.of(
-            'l', "<bold>",
-            'o', "<italic>",
-            'n', "<underlined>",
-            'm', "<strikethrough>",
-            'k', "<obfuscated>"
-    );
-
-    private static final Map<Character, String> DECORATION_CLOSE_MAP = Map.of(
-            'l', "</bold>",
-            'o', "</italic>",
-            'n', "</underlined>",
-            'm', "</strikethrough>",
-            'k', "</obfuscated>"
-    );
+    private static final String DECORATION_CODES = "lonmk";
+    private static final String[] DECORATION_OPEN_TAGS = {
+            "<bold>", "<italic>", "<underlined>", "<strikethrough>", "<obfuscated>"
+    };
+    private static final String[] DECORATION_CLOSE_TAGS = {
+            "</bold>", "</italic>", "</underlined>", "</strikethrough>", "</obfuscated>"
+    };
 
     private static final LegacyComponentSerializer LEGACY_SERIALIZER = LegacyComponentSerializer.builder()
             .character('§')
@@ -51,11 +37,12 @@ public final class MessageUtils {
             .useUnusualXRepeatedCharacterHexFormat()
             .build();
 
+    private record PrefixEntry(String raw, Component component) {}
+
     private final UltraSell plugin;
     private final MiniMessage miniMessage;
 
-    private String cachedPrefixRaw;
-    private Component cachedPrefix = Component.empty();
+    private volatile PrefixEntry prefixEntry = new PrefixEntry("", Component.empty());
 
     public MessageUtils(UltraSell plugin) {
         this.plugin = plugin;
@@ -68,66 +55,74 @@ public final class MessageUtils {
         return parse(text);
     }
 
-    private Component parse(String text) {
-        String normalized = text.replace('§', '&');
+    public String escape(String input) {
+        if (input == null || input.isEmpty()) return "";
+        return miniMessage.escapeTags(input).replace("&", "\\&").replace("§", "\\&");
+    }
 
+    private Component parse(String text) {
+        String normalized = text.indexOf('§') >= 0 ? text.replace('§', '&') : text;
+        if (normalized.indexOf('&') < 0) return miniMessage.deserialize(normalized);
+
+        normalized = BUNGEE_HEX_PATTERN.matcher(normalized)
+                .replaceAll(match -> "<color:#" + match.group(1).replace("&", "") + ">");
         normalized = HEX_PATTERN.matcher(normalized).replaceAll("<color:#$1>");
 
-        normalized = convertLegacyCodes(normalized);
-
-        return miniMessage.deserialize(normalized);
+        return miniMessage.deserialize(convertLegacyCodes(normalized));
     }
 
     private String convertLegacyCodes(String text) {
-        StringBuilder sb = new StringBuilder(text.length());
-        LinkedHashSet<Character> openDecorations = new LinkedHashSet<>();
+        int length = text.length();
+        StringBuilder out = new StringBuilder(length + 16);
+        int openDecorations = 0;
 
-        for (int i = 0; i < text.length(); i++) {
+        for (int i = 0; i < length; i++) {
             char ch = text.charAt(i);
 
-            if (ch == '&' && i + 1 < text.length()) {
+            if (ch == '\\' && i + 1 < length && text.charAt(i + 1) == '&') {
+                out.append('&');
+                i++;
+                continue;
+            }
+
+            if (ch == '&' && i + 1 < length) {
                 char code = Character.toLowerCase(text.charAt(i + 1));
 
-                String colorTag = COLOR_MAP.get(code);
-                if (colorTag != null) {
-                    closeAllDecorations(sb, openDecorations);
-                    sb.append(colorTag);
+                int color = COLOR_CODES.indexOf(code);
+                if (color >= 0) {
+                    openDecorations = closeDecorations(out, openDecorations);
+                    out.append(COLOR_TAGS[color]);
                     i++;
                     continue;
                 }
 
-                String decoTag = DECORATION_OPEN_MAP.get(code);
-                if (decoTag != null) {
-                    sb.append(decoTag);
-                    openDecorations.add(code);
+                int decoration = DECORATION_CODES.indexOf(code);
+                if (decoration >= 0) {
+                    out.append(DECORATION_OPEN_TAGS[decoration]);
+                    openDecorations |= 1 << decoration;
                     i++;
                     continue;
                 }
 
                 if (code == 'r') {
-                    closeAllDecorations(sb, openDecorations);
-                    sb.append("<reset>");
+                    openDecorations = closeDecorations(out, openDecorations);
+                    out.append("<reset>");
                     i++;
                     continue;
                 }
             }
 
-            sb.append(ch);
+            out.append(ch);
         }
 
-        return sb.toString();
+        return out.toString();
     }
 
-    private void closeAllDecorations(StringBuilder sb, LinkedHashSet<Character> openDecorations) {
-        ArrayList<Character> list = new ArrayList<>(openDecorations);
-        Collections.reverse(list);
-        for (char code : list) {
-            String closeTag = DECORATION_CLOSE_MAP.get(code);
-            if (closeTag != null) {
-                sb.append(closeTag);
-            }
+    private int closeDecorations(StringBuilder out, int openDecorations) {
+        for (int decoration = DECORATION_CLOSE_TAGS.length - 1; decoration >= 0; decoration--) {
+            if ((openDecorations & (1 << decoration)) != 0) out.append(DECORATION_CLOSE_TAGS[decoration]);
         }
-        openDecorations.clear();
+        return 0;
     }
 
     public String toLegacy(String text) {
@@ -154,11 +149,11 @@ public final class MessageUtils {
 
     private Component prefix(MessageManager mm) {
         String raw = mm.get("prefix");
-        if (!raw.equals(cachedPrefixRaw)) {
-            cachedPrefixRaw = raw;
-            cachedPrefix = deserialize(raw);
-        }
-        return cachedPrefix;
+        PrefixEntry current = prefixEntry;
+        if (current.raw().equals(raw)) return current.component();
+        PrefixEntry refreshed = new PrefixEntry(raw, deserialize(raw));
+        prefixEntry = refreshed;
+        return refreshed.component();
     }
 
     public void sendActionBar(Player player, String path, Object... replacements) {
@@ -170,5 +165,4 @@ public final class MessageUtils {
 
         NMSUtil.sendActionBar(player, component);
     }
-
 }

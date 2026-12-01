@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 public final class SellWandManager {
 
@@ -33,8 +34,9 @@ public final class SellWandManager {
     private final NamespacedKey multiplierKey;
     private final NamespacedKey templateKey;
 
-    private final Map<String, String> cachedNames = new HashMap<>();
-    private final Map<String, List<String>> cachedLores = new HashMap<>();
+    private record WandTexts(Map<String, String> names, Map<String, List<String>> lores) {}
+
+    private volatile WandTexts texts = new WandTexts(Map.of(), Map.of());
 
     public SellWandManager(UltraSell plugin) {
         this.plugin = plugin;
@@ -48,12 +50,15 @@ public final class SellWandManager {
     public void rebuildCache() {
         SellWandSettings cfg = plugin.getConfigManager().getSellWand();
         MessageUtils msg = plugin.getMessageUtils();
-        cachedNames.clear();
-        cachedLores.clear();
+        Map<String, String> names = new HashMap<>();
+        Map<String, List<String>> lores = new HashMap<>();
         for (SellWandTemplate t : cfg.templates().values()) {
-            cachedNames.put(t.id(), msg.toLegacy(t.name()));
-            cachedLores.put(t.id(), t.lore().stream().map(msg::toLegacy).toList());
+            names.put(t.id(), msg.toLegacy(t.name()));
+            List<String> lines = new ArrayList<>(t.lore().size());
+            for (String line : t.lore()) lines.add(msg.toLegacy(line));
+            lores.put(t.id(), List.copyOf(lines));
         }
+        texts = new WandTexts(Map.copyOf(names), Map.copyOf(lores));
     }
 
     public ItemStack createWand(int uses) {
@@ -71,7 +76,7 @@ public final class SellWandManager {
         ItemMeta meta = item.getItemMeta();
 
         if (meta != null) {
-            meta.setDisplayName(cachedNames.getOrDefault(t.id(), t.name()));
+            meta.setDisplayName(texts.names().getOrDefault(t.id(), t.name()));
             if (t.glow()) meta.setEnchantmentGlintOverride(true);
 
             PersistentDataContainer pdc = meta.getPersistentDataContainer();
@@ -118,22 +123,16 @@ public final class SellWandManager {
 
     public void sellContainer(Player player, Inventory container) {
         Map<Material, Double> prices = plugin.getConfigManager().getPrices();
+        ItemStack[] contents = container.getContents();
 
         double total = 0.0;
         int count = 0;
 
-        ItemStack[] contents = container.getContents();
-        for (int i = 0; i < contents.length; i++) {
-            ItemStack item = contents[i];
-            if (item == null || item.getType().isAir()) continue;
-            if (item.hasItemMeta()) continue;
-
-            Double price = prices.get(item.getType());
-            if (price == null) continue;
-
-            total += price * item.getAmount();
+        for (ItemStack item : contents) {
+            double unit = SellService.unitPrice(item, prices);
+            if (unit <= 0) continue;
+            total += unit * item.getAmount();
             count += item.getAmount();
-            container.setItem(i, null);
         }
 
         MessageUtils msg = plugin.getMessageUtils();
@@ -148,8 +147,17 @@ public final class SellWandManager {
 
         double wandMultiplier = readMultiplier(player.getInventory().getItemInMainHand());
         SellService sell = plugin.getSellService();
-        SellService.Payment payment = sell.deposit(player, total, count, wandMultiplier);
-        sell.notify(player, payment, "wand-sold", true);
+        Optional<SellService.Payment> payment = sell.tryDeposit(player, total, count, wandMultiplier);
+        if (payment.isEmpty()) {
+            sell.notifyDepositFailed(player);
+            return;
+        }
+
+        for (int slot = 0; slot < contents.length; slot++) {
+            if (SellService.unitPrice(contents[slot], prices) > 0) container.setItem(slot, null);
+        }
+
+        sell.notify(player, payment.get(), "wand-sold", true);
 
         SoundEntry success = cfg.getSellSuccessSound();
         if (success != null) success.play(player);
@@ -187,10 +195,11 @@ public final class SellWandManager {
     }
 
     private void applyLore(ItemMeta meta, String templateId, int uses, double multiplier) {
-        List<String> base = templateId != null ? cachedLores.get(templateId) : null;
+        Map<String, List<String>> lores = texts.lores();
+        List<String> base = templateId != null ? lores.get(templateId) : null;
         if (base == null) {
             SellWandTemplate fallback = plugin.getConfigManager().getSellWand().defaultTemplate();
-            base = cachedLores.get(fallback.id());
+            base = lores.get(fallback.id());
         }
         if (base == null || base.isEmpty()) return;
 

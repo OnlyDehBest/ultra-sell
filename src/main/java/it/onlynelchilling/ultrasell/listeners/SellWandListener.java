@@ -2,6 +2,7 @@ package it.onlynelchilling.ultrasell.listeners;
 
 import it.onlynelchilling.ultrasell.UltraSell;
 import it.onlynelchilling.ultrasell.config.ConfigManager.SellWandSettings;
+import it.onlynelchilling.ultrasell.wand.CooldownTracker;
 import it.onlynelchilling.ultrasell.wand.SellWandManager;
 import org.bukkit.block.Container;
 import org.bukkit.entity.Player;
@@ -14,14 +15,10 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
-import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-
 public final class SellWandListener implements Listener {
 
     private final UltraSell plugin;
-    private final Map<UUID, Long> lastUse = new ConcurrentHashMap<>();
+    private final CooldownTracker cooldowns = new CooldownTracker();
 
     public SellWandListener(UltraSell plugin) {
         this.plugin = plugin;
@@ -55,17 +52,13 @@ public final class SellWandListener implements Listener {
             return;
         }
 
-        if (cfg.cooldownMillis() > 0) {
-            long now = System.currentTimeMillis();
-            Long last = lastUse.put(player.getUniqueId(), now);
-            if (last != null && now - last < cfg.cooldownMillis()) return;
-        }
+        if (!cooldowns.tryAcquire(player.getUniqueId(), System.currentTimeMillis(), cfg.cooldownMillis())) return;
 
         wand.sellContainer(player, container.getInventory());
     }
 
     @EventHandler
     private void onQuit(PlayerQuitEvent event) {
-        lastUse.remove(event.getPlayer().getUniqueId());
+        cooldowns.remove(event.getPlayer().getUniqueId());
     }
 }

@@ -1,15 +1,11 @@
 package it.onlynelchilling.ultrasell.config;
 
 import it.onlynelchilling.ultrasell.UltraSell;
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 
-import java.text.DecimalFormat;
-import java.text.DecimalFormatSymbols;
 import java.util.*;
 
 public class ConfigManager {
@@ -20,31 +16,29 @@ public class ConfigManager {
     private volatile List<MultiplierEntry> multiplierEntries = List.of();
     private volatile boolean multiplierEnabled;
 
-    private String guiTitle;
-    private int guiSize;
-    private List<DecorationItem> decorations = List.of();
+    private volatile String guiTitle;
+    private volatile int guiSize;
+    private volatile List<DecorationItem> decorations = List.of();
 
-    private DecimalFormat priceFormat;
-    private DecimalFormat integerPriceFormat;
-    private final Cache<Double, String> smartCache = Caffeine.newBuilder().maximumSize(4096).build();
+    private volatile PriceFormatter priceFormatter = PriceFormatter.create(null, null);
 
-    private SoundEntry sellSuccessSound;
-    private SoundEntry sellFailSound;
+    private volatile SoundEntry sellSuccessSound;
+    private volatile SoundEntry sellFailSound;
 
-    private boolean worthLoreEnabled;
-    private String worthLoreFormat;
-    private boolean metricsEnabled;
+    private volatile boolean worthLoreEnabled;
+    private volatile String worthLoreFormat;
+    private volatile boolean metricsEnabled;
 
-    private boolean autoSellEnabled;
-    private int autoSellIntervalSeconds;
-    private boolean autoSellDefault;
-    private boolean autoSellIgnoreHand;
-    private boolean autoSellNotify;
+    private volatile boolean autoSellEnabled;
+    private volatile int autoSellIntervalSeconds;
+    private volatile boolean autoSellDefault;
+    private volatile boolean autoSellIgnoreHand;
+    private volatile boolean autoSellNotify;
 
-    private boolean autoPickupEnabled;
-    private boolean autoPickupNotify;
+    private volatile boolean autoPickupEnabled;
+    private volatile boolean autoPickupNotify;
 
-    private SellWandSettings sellWand;
+    private volatile SellWandSettings sellWand;
 
     public ConfigManager(UltraSell plugin) {
         this.plugin = plugin;
@@ -57,7 +51,6 @@ public class ConfigManager {
         loadMultipliers(c);
         loadGUISettings(c);
         loadSettings(c);
-        smartCache.invalidateAll();
     }
 
     private void loadPrices() {
@@ -120,15 +113,7 @@ public class ConfigManager {
 
 
     private void loadSettings(FileConfiguration c) {
-        try {
-            DecimalFormatSymbols sym = new DecimalFormatSymbols(Locale.forLanguageTag(c.getString("settings.price-locale")));
-            priceFormat = new DecimalFormat(c.getString("settings.price-format"), sym);
-            integerPriceFormat = new DecimalFormat("#,##0", sym);
-        } catch (Exception e) {
-            DecimalFormatSymbols d = new DecimalFormatSymbols(Locale.US);
-            priceFormat = new DecimalFormat("#,##0.00", d);
-            integerPriceFormat = new DecimalFormat("#,##0", d);
-        }
+        priceFormatter = PriceFormatter.create(c.getString("settings.price-locale"), c.getString("settings.price-format"));
         sellSuccessSound = loadSound(c, "sounds.sell-success", Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1.2f);
         sellFailSound = loadSound(c, "sounds.sell-fail", Sound.ENTITY_VILLAGER_NO, 0.7f, 0.8f);
         worthLoreEnabled = c.getBoolean("worth-lore.enabled");
@@ -214,18 +199,18 @@ public class ConfigManager {
         }
     }
 
-    public String formatPrice(double p) { return priceFormat.format(p); }
+    public String formatPrice(double p) { return priceFormatter.format(p); }
 
-    public String formatPriceSmart(double p) {
-        return smartCache.get(p, k ->
-                k == (long) (double) k ? integerPriceFormat.format((long) (double) k) : priceFormat.format(k));
+    public String formatPriceSmart(double p) { return priceFormatter.formatSmart(p); }
+
+    public void reloadFiles() {
+        ConfigType.reloadAll();
     }
 
     public void reload() {
-        ConfigType.reloadAll();
+        reloadFiles();
         load();
     }
-
 
     public Map<Material, Double> getPrices() { return prices; }
     public List<MultiplierEntry> getMultiplierEntries() { return multiplierEntries; }

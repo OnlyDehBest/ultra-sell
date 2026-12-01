@@ -23,7 +23,7 @@ public enum ConfigType {
     private static JavaPlugin plugin;
 
     private final String path;
-    private FileConfiguration config;
+    private volatile FileConfiguration config;
 
     ConfigType(String path) {
         this.path = path;
@@ -112,7 +112,6 @@ public enum ConfigType {
 
         config.setDefaults(defaults);
 
-        // isSet ignores defaults, so this reads only what is in the user's file
         int defaultVersion = defaults.getInt(VERSION_KEY, -1);
         int currentVersion = config.isSet(VERSION_KEY) ? config.getInt(VERSION_KEY) : -1;
         if (defaultVersion != -1 && currentVersion == defaultVersion) return;
@@ -143,7 +142,8 @@ public enum ConfigType {
                 config = plugin.getConfig();
                 config.setDefaults(defaults);
             }
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not save " + getPath() + ": " + e.getMessage());
         }
     }
 }

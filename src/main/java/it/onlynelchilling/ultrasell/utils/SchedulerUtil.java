@@ -3,25 +3,26 @@ package it.onlynelchilling.ultrasell.utils;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.util.concurrent.CompletableFuture;
+import java.lang.reflect.Method;
 import java.util.function.Consumer;
 
 public final class SchedulerUtil {
 
     private static final boolean FOLIA;
-    private static MethodHandle GET_ASYNC_SCHEDULER;
-    private static MethodHandle ASYNC_RUN_NOW;
-    private static MethodHandle GET_GLOBAL_SCHEDULER;
-    private static MethodHandle GLOBAL_RUN;
-    private static MethodHandle GLOBAL_RUN_AT_FIXED_RATE;
-    private static MethodHandle ENTITY_GET_SCHEDULER;
-    private static MethodHandle ENTITY_RUN;
-    private static MethodHandle ENTITY_RUN_DELAYED;
-    private static java.lang.reflect.Method SCHEDULED_TASK_CANCEL;
+    private static final MethodHandle GET_ASYNC_SCHEDULER;
+    private static final MethodHandle ASYNC_RUN_NOW;
+    private static final MethodHandle GET_GLOBAL_SCHEDULER;
+    private static final MethodHandle GLOBAL_RUN;
+    private static final MethodHandle GLOBAL_RUN_AT_FIXED_RATE;
+    private static final MethodHandle ENTITY_GET_SCHEDULER;
+    private static final MethodHandle ENTITY_RUN;
+    private static final MethodHandle ENTITY_RUN_DELAYED;
+    private static final MethodHandle SCHEDULED_TASK_CANCEL;
 
     static {
         boolean folia;
@@ -31,30 +32,54 @@ public final class SchedulerUtil {
         } catch (ClassNotFoundException e) {
             folia = false;
         }
-        FOLIA = folia;
-        if (FOLIA) {
+
+        MethodHandle getAsyncScheduler = null;
+        MethodHandle asyncRunNow = null;
+        MethodHandle getGlobalScheduler = null;
+        MethodHandle globalRun = null;
+        MethodHandle globalRunAtFixedRate = null;
+        MethodHandle entityGetScheduler = null;
+        MethodHandle entityRun = null;
+        MethodHandle entityRunDelayed = null;
+        MethodHandle scheduledTaskCancel = null;
+
+        if (folia) {
             try {
                 MethodHandles.Lookup lookup = MethodHandles.lookup();
                 Class<?> asyncScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.AsyncScheduler");
                 Class<?> globalScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler");
                 Class<?> entityScheduler = Class.forName("io.papermc.paper.threadedregions.scheduler.EntityScheduler");
                 Class<?> scheduledTask = Class.forName("io.papermc.paper.threadedregions.scheduler.ScheduledTask");
+                Class<?> serverClass = Bukkit.getServer().getClass();
 
-                GET_ASYNC_SCHEDULER = lookup.findVirtual(Bukkit.getServer().getClass(), "getAsyncScheduler", MethodType.methodType(asyncScheduler));
-
-                ASYNC_RUN_NOW = lookup.findVirtual(asyncScheduler, "runNow", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
-                GET_GLOBAL_SCHEDULER = lookup.findVirtual(Bukkit.getServer().getClass(), "getGlobalRegionScheduler", MethodType.methodType(globalScheduler));
-                GLOBAL_RUN = lookup.findVirtual(globalScheduler, "run", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
-                GLOBAL_RUN_AT_FIXED_RATE = lookup.findVirtual(globalScheduler, "runAtFixedRate", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, long.class, long.class));
-                ENTITY_GET_SCHEDULER = lookup.findVirtual(Entity.class, "getScheduler", MethodType.methodType(entityScheduler));
-                ENTITY_RUN = lookup.findVirtual(entityScheduler, "run", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, Runnable.class));
-                ENTITY_RUN_DELAYED = lookup.findVirtual(entityScheduler, "runDelayed", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, Runnable.class, long.class));
-                SCHEDULED_TASK_CANCEL = scheduledTask.getMethod("cancel");
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to init Folia scheduler handles", e);
+                getAsyncScheduler = lookup.findVirtual(serverClass, "getAsyncScheduler", MethodType.methodType(asyncScheduler));
+                asyncRunNow = lookup.findVirtual(asyncScheduler, "runNow", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
+                getGlobalScheduler = lookup.findVirtual(serverClass, "getGlobalRegionScheduler", MethodType.methodType(globalScheduler));
+                globalRun = lookup.findVirtual(globalScheduler, "run", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class));
+                globalRunAtFixedRate = lookup.findVirtual(globalScheduler, "runAtFixedRate", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, long.class, long.class));
+                entityGetScheduler = lookup.findVirtual(Entity.class, "getScheduler", MethodType.methodType(entityScheduler));
+                entityRun = lookup.findVirtual(entityScheduler, "run", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, Runnable.class));
+                entityRunDelayed = lookup.findVirtual(entityScheduler, "runDelayed", MethodType.methodType(scheduledTask, Plugin.class, Consumer.class, Runnable.class, long.class));
+                Method cancel = scheduledTask.getMethod("cancel");
+                scheduledTaskCancel = lookup.unreflect(cancel);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Failed to init Folia scheduler handles", e);
             }
         }
+
+        FOLIA = folia;
+        GET_ASYNC_SCHEDULER = getAsyncScheduler;
+        ASYNC_RUN_NOW = asyncRunNow;
+        GET_GLOBAL_SCHEDULER = getGlobalScheduler;
+        GLOBAL_RUN = globalRun;
+        GLOBAL_RUN_AT_FIXED_RATE = globalRunAtFixedRate;
+        ENTITY_GET_SCHEDULER = entityGetScheduler;
+        ENTITY_RUN = entityRun;
+        ENTITY_RUN_DELAYED = entityRunDelayed;
+        SCHEDULED_TASK_CANCEL = scheduledTaskCancel;
     }
+
+    private SchedulerUtil() {}
 
     public static boolean isFolia() {
         return FOLIA;
@@ -69,7 +94,7 @@ public final class SchedulerUtil {
                 throw new RuntimeException(e);
             }
         } else {
-            CompletableFuture.runAsync(task);
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
         }
     }
 
@@ -116,8 +141,8 @@ public final class SchedulerUtil {
                 throw new RuntimeException(e);
             }
         }
-        org.bukkit.scheduler.BukkitTask t = Bukkit.getScheduler().runTaskTimer(plugin, task, d, p);
-        return t::cancel;
+        BukkitTask scheduled = Bukkit.getScheduler().runTaskTimer(plugin, task, d, p);
+        return scheduled::cancel;
     }
 
     public static void runForEntityLater(Plugin plugin, Entity entity, Runnable task, Runnable retired, long delayTicks) {

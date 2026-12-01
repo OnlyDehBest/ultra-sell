@@ -3,9 +3,13 @@ package it.onlynelchilling.ultrasell.sell;
 import it.onlynelchilling.ultrasell.UltraSell;
 import it.onlynelchilling.ultrasell.config.ConfigManager;
 import it.onlynelchilling.ultrasell.utils.MessageUtils;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 
 public final class SellService {
 
@@ -15,18 +19,40 @@ public final class SellService {
         this.plugin = plugin;
     }
 
+    public static double unitPrice(ItemStack item, Map<Material, Double> prices) {
+        if (item == null || item.getType().isAir() || item.hasItemMeta()) return 0.0;
+        Double price = prices.get(item.getType());
+        return price != null ? price : 0.0;
+    }
+
+    public Optional<Payment> tryDeposit(Player player, double total, int count, double extraMultiplier) {
+        double multiplier = plugin.getPlayerCache().multiplier(player) * extraMultiplier;
+        double finalPrice = total * multiplier;
+
+        if (!plugin.getVaultHook().deposit(player, finalPrice)) {
+            plugin.getLogger().warning("Economy refused a deposit of " + finalPrice + " for " + player.getName());
+            return Optional.empty();
+        }
+        plugin.getPlayerCache().get(player).stats().add(count, finalPrice);
+
+        return Optional.of(new Payment(finalPrice, multiplier, count));
+    }
+
+    @Deprecated(since = "1.2.2")
     public Payment deposit(Player player, double total, int count) {
         return deposit(player, total, count, 1.0);
     }
 
+    @Deprecated(since = "1.2.2")
     public Payment deposit(Player player, double total, int count, double extraMultiplier) {
         double multiplier = plugin.getPlayerCache().multiplier(player) * extraMultiplier;
-        double finalPrice = total * multiplier;
+        return tryDeposit(player, total, count, extraMultiplier).orElse(new Payment(0.0, multiplier, 0));
+    }
 
-        plugin.getVaultHook().depositPlayer(player, finalPrice);
-        plugin.getPlayerCache().get(player).stats().add(count, finalPrice);
-
-        return new Payment(finalPrice, multiplier, count);
+    public void notifyDepositFailed(Player player) {
+        plugin.getMessageUtils().send(player, "deposit-failed");
+        ConfigManager.SoundEntry sound = plugin.getConfigManager().getSellFailSound();
+        if (sound != null) sound.play(player);
     }
 
     public void notify(Player player, Payment payment, String baseKey, boolean chat) {

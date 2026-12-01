@@ -1,6 +1,7 @@
 package it.onlynelchilling.ultrasell.utils;
 
 import com.cryptomorin.xseries.reflection.minecraft.MinecraftConnection;
+import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
@@ -12,14 +13,13 @@ import org.bukkit.entity.Player;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.Arrays;
 
 public final class NMSUtil {
 
-    private static boolean initialized;
-    private static Constructor<?> systemChatCtor;
-    private static Method fromJsonMethod;
-    private static Object registryAccess;
+    private static volatile boolean initialized;
+    private static volatile Constructor<?> systemChatCtor;
+    private static volatile Method fromJsonMethod;
+    private static volatile Object registryAccess;
 
     private static final LegacyComponentSerializer LEGACY = LegacyComponentSerializer.builder()
             .character('§')
@@ -60,14 +60,15 @@ public final class NMSUtil {
     private static Method resolveFromJson(Class<?> componentClass) throws Exception {
         Class<?> serializer = Class.forName("net.minecraft.network.chat.Component$Serializer");
 
-        return Arrays.stream(serializer.getMethods())
-                .filter(m -> Modifier.isStatic(m.getModifiers()))
-                .filter(m -> m.getParameterCount() == 2)
-                .filter(m -> m.getParameterTypes()[0] == String.class)
-                .filter(m -> m.getParameterTypes()[1].isInstance(registryAccess))
-                .filter(m -> componentClass.isAssignableFrom(m.getReturnType()))
-                .findFirst()
-                .orElseThrow(() -> new RuntimeException("Component.Serializer fromJson not found"));
+        for (Method method : serializer.getMethods()) {
+            if (!Modifier.isStatic(method.getModifiers())) continue;
+            if (method.getParameterCount() != 2) continue;
+            Class<?>[] parameters = method.getParameterTypes();
+            if (parameters[0] != String.class || !parameters[1].isInstance(registryAccess)) continue;
+            if (!componentClass.isAssignableFrom(method.getReturnType())) continue;
+            return method;
+        }
+        throw new RuntimeException("Component.Serializer fromJson not found");
     }
 
     public static void sendMessage(Player player, Component component) {
@@ -79,6 +80,15 @@ public final class NMSUtil {
     }
 
     private static void send(Player player, Component component, boolean overlay) {
+        if (player instanceof Audience audience) {
+            if (overlay) {
+                audience.sendActionBar(component);
+            } else {
+                audience.sendMessage(component);
+            }
+            return;
+        }
+
         if (!initialized) {
             fallback(player, component, overlay);
             return;

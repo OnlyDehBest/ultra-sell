@@ -13,13 +13,16 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 
 import java.util.Map;
+import java.util.Optional;
 
 public final class AutoSellTask {
 
     public static final String PERMISSION = "ultrasell.auto";
 
+    private static final int STORAGE_SLOTS = 36;
+
     private final UltraSell plugin;
-    private Runnable cancel;
+    private volatile Runnable cancel;
 
     public AutoSellTask(UltraSell plugin) {
         this.plugin = plugin;
@@ -34,55 +37,64 @@ public final class AutoSellTask {
     }
 
     public void stop() {
-        if (cancel != null) {
-            try { cancel.run(); } catch (Throwable ignored) {}
+        Runnable current = cancel;
+        if (current != null) {
+            try { current.run(); } catch (Throwable ignored) {}
             cancel = null;
         }
     }
 
     private void tick() {
+        boolean regionized = SchedulerUtil.isFolia();
         for (CachedPlayer cp : plugin.getPlayerCache().all().values()) {
             if (!cp.stats().autoSell()) continue;
             Player player = Bukkit.getPlayer(cp.uuid());
-            if (player == null || !player.isOnline()) continue;
-            if (!player.hasPermission(PERMISSION)) continue;
-            SchedulerUtil.runForEntity(plugin, player, () -> process(player), null);
+            if (player == null) continue;
+            if (regionized) {
+                SchedulerUtil.runForEntity(plugin, player, () -> process(player), null);
+            } else {
+                process(player);
+            }
         }
     }
 
     private void process(Player player) {
+        if (!player.isOnline() || !player.hasPermission(PERMISSION)) return;
+
         ConfigManager cfg = plugin.getConfigManager();
         Map<Material, Double> prices = cfg.getPrices();
-        PlayerInventory inv = player.getInventory();
-        int handSlot = inv.getHeldItemSlot();
-        boolean ignoreHand = cfg.isAutoSellIgnoreHand();
+        PlayerInventory inventory = player.getInventory();
+        ItemStack[] contents = inventory.getStorageContents();
+        int limit = Math.min(contents.length, STORAGE_SLOTS);
+        int skippedSlot = cfg.isAutoSellIgnoreHand() ? inventory.getHeldItemSlot() : -1;
 
         double total = 0.0;
         int count = 0;
-
-        for (int i = 0; i < 36; i++) {
-            if (ignoreHand && i == handSlot) continue;
-            ItemStack item = inv.getItem(i);
-            if (item == null || item.getType().isAir()) continue;
-            Double price = prices.get(item.getType());
-            if (price == null) continue;
-            if (item.hasItemMeta()) continue;
-            total += price * item.getAmount();
-            count += item.getAmount();
-            inv.setItem(i, null);
+        for (int slot = 0; slot < limit; slot++) {
+            if (slot == skippedSlot) continue;
+            double unit = SellService.unitPrice(contents[slot], prices);
+            if (unit <= 0) continue;
+            int amount = contents[slot].getAmount();
+            total += unit * amount;
+            count += amount;
         }
 
         if (count == 0 || total <= 0) return;
 
         SellService sell = plugin.getSellService();
-        SellService.Payment payment = sell.deposit(player, total, count);
+        Optional<SellService.Payment> payment = sell.tryDeposit(player, total, count, 1.0);
+        if (payment.isEmpty()) return;
+
+        for (int slot = 0; slot < limit; slot++) {
+            if (slot == skippedSlot) continue;
+            if (SellService.unitPrice(contents[slot], prices) > 0) inventory.setItem(slot, null);
+        }
 
         if (!cfg.isAutoSellNotify()) return;
 
-        sell.notify(player, payment, "auto-sell-success", false);
+        sell.notify(player, payment.get(), "auto-sell-success", false);
 
         SoundEntry sound = cfg.getSellSuccessSound();
         if (sound != null) sound.play(player);
     }
 }
-

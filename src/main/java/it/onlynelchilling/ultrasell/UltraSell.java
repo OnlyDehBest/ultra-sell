@@ -23,6 +23,7 @@ import it.onlynelchilling.ultrasell.utils.SchedulerUtil;
 import org.bstats.bukkit.Metrics;
 import org.bstats.charts.MultiLineChart;
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.HashMap;
@@ -41,7 +42,8 @@ public final class UltraSell extends JavaPlugin {
     private SellService sellService;
     private SellWandManager sellWandManager;
     private MessageUtils messageUtils;
-    private Runnable worthLoreRebuilder;
+    private BukkitCommandManager commandManager;
+    private volatile PacketEventsHook.Registration worthLoreRegistration;
     private AutoSellTask autoSellTask;
 
     @Override
@@ -68,13 +70,16 @@ public final class UltraSell extends JavaPlugin {
         }
 
         playerCache = new PlayerCache(this);
-        Bukkit.getOnlinePlayers().forEach(p -> playerCache.loadAsync(p));
+        playerCache.startAutoSave();
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            playerCache.loadAsync(online);
+        }
 
         sellService = new SellService(this);
         sellGUISystem = new SellGUISystem(this);
         sellWandManager = new SellWandManager(this);
 
-        BukkitCommandManager commandManager = new BukkitCommandManager(this);
+        commandManager = new BukkitCommandManager(this);
         commandManager.getCommandCompletions().registerCompletion("wandtemplates",
                 c -> configManager.getSellWand().templates().keySet());
         commandManager.registerCommand(new SellCommand(this));
@@ -82,18 +87,9 @@ public final class UltraSell extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new SellGUIListener(this), this);
         getServer().getPluginManager().registerEvents(new SellWandListener(this), this);
         getServer().getPluginManager().registerEvents(new PlayerJoinListener(this), this);
-        if (configManager.isAutoPickupEnabled()) {
-            getServer().getPluginManager().registerEvents(new AutoPickupListener(this), this);
-        }
+        getServer().getPluginManager().registerEvents(new AutoPickupListener(this), this);
 
-        if (configManager.isWorthLoreEnabled()
-                && getServer().getPluginManager().getPlugin("packetevents") != null) {
-            try {
-                worthLoreRebuilder = PacketEventsHook.register(this);
-            } catch (Throwable e) {
-                getLogger().severe("PacketEvents hook failed: " + e.getMessage());
-            }
-        }
+        syncWorthLoreHook();
 
         if (configManager.isMetricsEnabled()) SchedulerUtil.runAsync(this, this::bstats);
 
@@ -104,12 +100,47 @@ public final class UltraSell extends JavaPlugin {
     @Override
     public void onDisable() {
         if (autoSellTask != null) autoSellTask.stop();
+        PacketEventsHook.Registration registration = worthLoreRegistration;
+        if (registration != null) {
+            registration.unregister().run();
+            worthLoreRegistration = null;
+        }
+        if (commandManager != null) commandManager.unregisterCommands();
         if (playerCache != null) playerCache.flushAll();
         if (databaseManager != null) databaseManager.close();
     }
 
+    public void applyReloadedConfig() {
+        configManager.load();
+        messageManager.reload();
+        vaultHook.refreshCurrencyName();
+        sellGUISystem.rebuildGUICache();
+        sellWandManager.rebuildCache();
+        syncWorthLoreHook();
+        autoSellTask.start();
+    }
+
     public void rebuildWorthLoreCache() {
-        if (worthLoreRebuilder != null) worthLoreRebuilder.run();
+        syncWorthLoreHook();
+    }
+
+    private void syncWorthLoreHook() {
+        boolean wanted = configManager.isWorthLoreEnabled()
+                && getServer().getPluginManager().getPlugin("packetevents") != null;
+        PacketEventsHook.Registration current = worthLoreRegistration;
+
+        if (wanted && current == null) {
+            try {
+                worthLoreRegistration = PacketEventsHook.registerListener(this);
+            } catch (Throwable e) {
+                getLogger().severe("PacketEvents hook failed: " + e.getMessage());
+            }
+        } else if (!wanted && current != null) {
+            current.unregister().run();
+            worthLoreRegistration = null;
+        } else if (current != null) {
+            current.rebuild().run();
+        }
     }
 
     private void bstats() {
@@ -133,4 +164,3 @@ public final class UltraSell extends JavaPlugin {
     public MessageUtils getMessageUtils() { return messageUtils; }
     public AutoSellTask getAutoSellTask() { return autoSellTask; }
 }
-

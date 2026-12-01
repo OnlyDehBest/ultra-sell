@@ -32,3 +32,4 @@ wand-received: "&aYou received a sell wand with &e{uses} &auses!"
 wand-given: "&aSell wand with &e{uses} &auses given to &e{player}&a."
 wand-unknown-template: "&cUnknown wand template &e{template}&c. Available: &e{templates}"
 
+deposit-failed: "&cThe economy refused the payment, your items were not removed."

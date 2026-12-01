@@ -4,16 +4,20 @@ import co.aikar.commands.BaseCommand;
 import co.aikar.commands.annotation.*;
 import co.aikar.commands.bukkit.contexts.OnlinePlayer;
 import it.onlynelchilling.ultrasell.UltraSell;
+import it.onlynelchilling.ultrasell.utils.SchedulerUtil;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @CommandAlias("sell")
 public class SellCommand extends BaseCommand {
 
     private final UltraSell plugin;
+    private final AtomicBoolean reloading = new AtomicBoolean();
 
     public SellCommand(UltraSell plugin) {
         this.plugin = plugin;
@@ -36,9 +40,7 @@ public class SellCommand extends BaseCommand {
             plugin.getMessageUtils().send(player, "auto-sell-disabled-global");
             return;
         }
-        var stats = plugin.getPlayerCache().get(player).stats();
-        boolean now = !stats.autoSell();
-        stats.setAutoSell(now);
+        boolean now = plugin.getPlayerCache().get(player).stats().toggleAutoSell();
         plugin.getMessageUtils().send(player, now ? "auto-sell-enabled" : "auto-sell-disabled");
     }
 
@@ -49,9 +51,7 @@ public class SellCommand extends BaseCommand {
             plugin.getMessageUtils().send(player, "auto-pickup-disabled-global");
             return;
         }
-        var stats = plugin.getPlayerCache().get(player).stats();
-        boolean now = !stats.autoPickup();
-        stats.setAutoPickup(now);
+        boolean now = plugin.getPlayerCache().get(player).stats().toggleAutoPickup();
         plugin.getMessageUtils().send(player, now ? "auto-pickup-enabled" : "auto-pickup-disabled");
     }
 
@@ -64,14 +64,19 @@ public class SellCommand extends BaseCommand {
         Player receiver = target.getPlayer();
 
         if (!cfg.enabled()) {
-            if (sender instanceof Player player) plugin.getMessageUtils().send(player, "wand-disabled-global");
+            if (sender instanceof Player player) {
+                plugin.getMessageUtils().send(player, "wand-disabled-global");
+            } else {
+                sender.sendMessage("Sell wand is disabled in config.yml");
+            }
             return;
         }
 
         if (template != null && !cfg.templates().containsKey(template.toLowerCase(Locale.ROOT))) {
             if (sender instanceof Player player) {
                 plugin.getMessageUtils().send(player, "wand-unknown-template",
-                        "{template}", template, "{templates}", String.join(", ", cfg.templates().keySet()));
+                        "{template}", plugin.getMessageUtils().escape(template),
+                        "{templates}", String.join(", ", cfg.templates().keySet()));
             } else {
                 sender.sendMessage("Unknown wand template: " + template
                         + " (available: " + String.join(", ", cfg.templates().keySet()) + ")");
@@ -85,8 +90,10 @@ public class SellCommand extends BaseCommand {
         var wandTemplate = cfg.template(template);
         ItemStack wand = plugin.getSellWandManager()
                 .createWand(wandTemplate.id(), wandUses, wandTemplate.defaultMultiplier());
-        receiver.getInventory().addItem(wand).values()
-                .forEach(left -> receiver.getWorld().dropItem(receiver.getLocation(), left));
+        Map<Integer, ItemStack> leftovers = receiver.getInventory().addItem(wand);
+        for (ItemStack left : leftovers.values()) {
+            receiver.getWorld().dropItem(receiver.getLocation(), left);
+        }
 
         String usesText = plugin.getSellWandManager().formatUses(wandUses);
         plugin.getMessageUtils().send(receiver, "wand-received", "{uses}", usesText);
@@ -99,15 +106,37 @@ public class SellCommand extends BaseCommand {
     @Subcommand("reload")
     @CommandPermission("ultrasell.reload")
     public void onReload(CommandSender sender) {
-        plugin.getConfigManager().reload();
-        plugin.getMessageManager().reload();
-        plugin.getSellGUISystem().rebuildGUICache();
-        plugin.getSellWandManager().rebuildCache();
-        plugin.rebuildWorthLoreCache();
-        plugin.getAutoSellTask().start();
+        if (!reloading.compareAndSet(false, true)) return;
+
+        SchedulerUtil.runAsync(plugin, () -> {
+            try {
+                plugin.getConfigManager().reloadFiles();
+            } catch (RuntimeException e) {
+                reloading.set(false);
+                plugin.getLogger().severe("Reload failed while reading the configuration files: " + e.getMessage());
+                sender.sendMessage("UltraSell reload failed, check the console.");
+                return;
+            }
+            SchedulerUtil.runSync(plugin, () -> finishReload(sender));
+        });
+    }
+
+    private void finishReload(CommandSender sender) {
+        try {
+            plugin.applyReloadedConfig();
+        } catch (RuntimeException e) {
+            plugin.getLogger().severe("Reload failed while applying the configuration: " + e.getMessage());
+            sender.sendMessage("UltraSell reload failed, check the console.");
+            return;
+        } finally {
+            reloading.set(false);
+        }
 
         if (sender instanceof Player player) {
-            plugin.getMessageUtils().send(player, "reload-success");
+            SchedulerUtil.runForEntity(plugin, player,
+                    () -> plugin.getMessageUtils().send(player, "reload-success"), null);
+        } else {
+            sender.sendMessage("UltraSell configuration reloaded.");
         }
     }
 }

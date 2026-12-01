@@ -9,17 +9,18 @@ import java.util.Map;
 
 public final class MessageManager {
 
-    private final Map<String, String> messages = new HashMap<>();
+    private volatile Map<String, String> messages = Map.of();
 
     public MessageManager(UltraSell plugin) {
         load();
     }
 
     public void load() {
-        messages.clear();
         FileConfiguration c = ConfigType.MESSAGES.getConfig();
+        Map<String, String> loaded = new HashMap<>();
         for (String key : c.getKeys(true))
-            if (c.isString(key)) messages.put(key, c.getString(key));
+            if (c.isString(key)) loaded.put(key, c.getString(key));
+        messages = Map.copyOf(loaded);
     }
 
     public void reload() {
@@ -41,5 +42,3 @@ public final class MessageManager {
         return messages.containsKey(key);
     }
 }
-
-
