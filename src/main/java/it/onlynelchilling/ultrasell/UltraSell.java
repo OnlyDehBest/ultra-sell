@@ -136,6 +136,7 @@ public final class UltraSell extends JavaPlugin {
                 getLogger().severe("PacketEvents hook failed: " + e.getMessage());
             }
         } else if (!wanted && current != null) {
+            current.rebuild().run();
             current.unregister().run();
             worthLoreRegistration = null;
         } else if (current != null) {
